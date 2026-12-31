@@ -238,6 +238,142 @@ def test_validation_errors():
             pass
 
 
+def _make_fake_cutout(pil_img: Image.Image) -> Image.Image:
+    rgba = pil_img.convert("RGBA")
+    w, h = rgba.size
+    alpha = np.zeros((h, w), dtype=np.uint8)
+    alpha[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4] = 255
+    rgba.putalpha(Image.fromarray(alpha, mode="L"))
+    return rgba
+
+
+def test_cutout_auto_hq_effects_and_autocrop():
+    img = _make_studio_image(400, 300, bg=(240, 240, 240))
+    raw = _img_to_bytes(img)
+
+    # Auto mode (IS-Net) with auto_crop + outline + shadow
+    with patch.object(ip, "remove_background_ai", side_effect=_make_fake_cutout):
+        res = ip.process_subject_cutout(
+            raw,
+            mode="auto",
+            auto_crop=True,
+            padding_percent=10,
+            bg_mode="transparent",
+            add_outline=True,
+            outline_color="#FF0000",
+            outline_width=6,
+            add_shadow=True,
+            output_format="PNG",
+        )
+        assert res["mode"] == "auto"
+        out = _decode_result(res)
+        assert out.mode == "RGBA"
+        # Trimmed subject is 200x150 + padding/effect room -> smaller than original 400x300
+        assert out.width < 400 and out.height < 300
+        alpha = np.asarray(out.split()[-1])
+        # Center opaque, extreme corner transparent
+        assert alpha[out.height // 2, out.width // 2] == 255
+        assert alpha[0, 0] == 0
+
+    # HQ mode (BiRefNet-lite) with solid background
+    with patch.object(ip, "remove_background_hq", side_effect=_make_fake_cutout):
+        res_hq = ip.process_subject_cutout(
+            raw,
+            mode="hq",
+            bg_mode="solid",
+            bg_color="#112233",
+            output_format="WEBP",
+        )
+        assert res_hq["mode"] == "hq"
+        assert res_hq["new_size"] == "400x300"
+        arr = np.asarray(_decode_result(res_hq).convert("RGB"))
+        assert np.allclose(arr[5, 5], (0x11, 0x22, 0x33), atol=4)
+
+
+def test_cutout_interactive_sam_pipeline_and_embedding_cache():
+    img = _make_studio_image(500, 250, bg=(230, 230, 230))
+    raw = _img_to_bytes(img)
+
+    class _FakeInput:
+        def __init__(self, name):
+            self.name = name
+
+    encoder_calls = {"count": 0}
+    decoder_calls = {"count": 0, "last_coords": None, "last_labels": None}
+
+    class _FakeEncoder:
+        def get_inputs(self):
+            return [_FakeInput("input_image")]
+
+        def run(self, _, feeds):
+            encoder_calls["count"] += 1
+            tensor = feeds["input_image"]
+            assert tensor.shape == (684, 1024, 3)
+            return [np.zeros((1, 256, 64, 64), dtype=np.float32)]
+
+    class _FakeDecoder:
+        def run(self, _, feeds):
+            decoder_calls["count"] += 1
+            decoder_calls["last_coords"] = feeds["point_coords"]
+            decoder_calls["last_labels"] = feeds["point_labels"]
+            mask = np.full((1, 1, 684, 1024), -5.0, dtype=np.float32)
+            mask[0, 0, 100:400, 200:800] = 5.0
+            iou = np.array([[0.95]], dtype=np.float32)
+            return [mask, iou, np.zeros((1, 1, 256, 256), dtype=np.float32)]
+
+    fake_pair = (_FakeEncoder(), _FakeDecoder())
+    ip._sam_embeddings.clear()
+
+    with patch.object(ip, "_get_model_group", return_value=fake_pair):
+        # First click -> runs encoder + decoder
+        res1 = ip.process_subject_cutout(
+            raw,
+            mode="interactive",
+            points=[{"x": 250, "y": 125, "label": 1}],
+            output_format="PNG",
+        )
+        assert res1["mode"] == "interactive"
+        assert res1["new_size"] == "500x250"
+        assert encoder_calls["count"] == 1
+        assert decoder_calls["count"] == 1
+        # Check padding point appended: N+1 = 2 points
+        assert decoder_calls["last_coords"].shape == (1, 2, 2)
+        assert list(decoder_calls["last_labels"][0]) == [1.0, -1.0]
+
+        # Second refinement click on the SAME image -> reuses cached embedding!
+        res2 = ip.process_subject_cutout(
+            raw,
+            mode="interactive",
+            points=[{"x": 250, "y": 125, "label": 1}, {"x": 10, "y": 10, "label": 0}],
+            output_format="PNG",
+        )
+        assert encoder_calls["count"] == 1, "Expected SAM encoder embedding cache hit!"
+        assert decoder_calls["count"] == 2
+        assert list(decoder_calls["last_labels"][0]) == [1.0, 0.0, -1.0]
+        out2 = _decode_result(res2)
+        assert out2.mode == "RGBA"
+        alpha = np.asarray(out2.split()[-1])
+        assert alpha[125, 250] > 200
+        assert alpha[5, 5] == 0
+
+
+def test_cutout_validation_errors():
+    raw = _img_to_bytes(_make_studio_image(100, 100))
+    for kwargs in (
+        {"mode": "unknown"},
+        {"bg_mode": "blur"},
+        {"output_format": "BMP"},
+        {"padding_percent": 40},
+        {"outline_width": 0},
+        {"bg_color": "invalid"},
+    ):
+        try:
+            ip.process_subject_cutout(raw, **kwargs)
+            assert False, f"Expected ValueError for {kwargs}"
+        except ValueError:
+            pass
+
+
 if __name__ == "__main__":
     test_contain_studio_edge_flat()
     test_contain_studio_edge_gradient_seamless()
@@ -247,4 +383,7 @@ if __name__ == "__main__":
     test_cover_stretch_and_proportional()
     test_remove_bg_centers_trimmed_subject_with_padding()
     test_validation_errors()
+    test_cutout_auto_hq_effects_and_autocrop()
+    test_cutout_interactive_sam_pipeline_and_embedding_cache()
+    test_cutout_validation_errors()
     print("ALL TESTS PASSED!")

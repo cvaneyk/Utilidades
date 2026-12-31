@@ -1,4 +1,5 @@
 import { useState, useCallback, useRef } from "react";
+import { Link } from "react-router-dom";
 import axios from "axios";
 import { toast } from "sonner";
 import {
@@ -13,6 +14,8 @@ import {
     Wand2,
     Eye,
     Info,
+    Scissors,
+    ArrowRight,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -329,6 +332,30 @@ export default function ImageResizer() {
             </div>
 
             <form onSubmit={handleSubmit} className="max-w-4xl mx-auto space-y-6" aria-label="Configuración de redimensionado de imágenes">
+                {/* Tip banner linking to Subject Cutout */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl border border-emerald-500/20 bg-gradient-to-r from-emerald-500/10 via-cyan-500/5 to-transparent">
+                    <div className="flex items-start gap-3">
+                        <div className="w-9 h-9 rounded-lg bg-emerald-500/20 flex items-center justify-center shrink-0 mt-0.5">
+                            <Scissors className="w-4 h-4 text-emerald-300" />
+                        </div>
+                        <div className="text-sm">
+                            <p className="font-medium text-foreground">
+                                ¿Necesitas recortar un sujeto antes de redimensionar?
+                            </p>
+                            <p className="text-xs text-muted-foreground mt-0.5">
+                                Si buscas máxima precisión (pelo, bordes complejos) o elegir qué objeto recortar haciendo clic, hazlo primero en{" "}
+                                <strong className="text-foreground">Recortar Sujeto</strong> y luego vuelve aquí para ajustar el tamaño.
+                            </p>
+                        </div>
+                    </div>
+                    <Button asChild size="sm" variant="outline" className="shrink-0 bg-emerald-500/10 border-emerald-500/30 hover:bg-emerald-500/20 text-emerald-200">
+                        <Link to="/subject-cutout">
+                            Ir a Recortar Sujeto
+                            <ArrowRight className="w-3.5 h-3.5 ml-1.5" />
+                        </Link>
+                    </Button>
+                </div>
+
                 {/* Settings */}
                 <Card className="bg-card/40 backdrop-blur-md border-white/5">
                     <CardHeader>

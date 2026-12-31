@@ -21,14 +21,18 @@ import string
 import secrets
 import re
 import httpx
+import json
 import asyncio
 import shutil
 import tempfile
 from image_processing import (
+    ALLOWED_CUTOUT_BG_MODES,
+    ALLOWED_CUTOUT_MODES,
     ALLOWED_FILL_MODES,
     ALLOWED_FIT_MODES,
     ALLOWED_OUTPUT_FORMATS,
     process_resize_image,
+    process_subject_cutout,
 )
 
 ROOT_DIR = Path(__file__).parent
@@ -184,6 +188,27 @@ class ResizeBase64Request(BaseModel):
     bg_color: str = "#FFFFFF"
     remove_bg: bool = False
     padding_percent: int = 0
+
+# Subject Cutout JSON Models
+class CutoutPoint(BaseModel):
+    x: float
+    y: float
+    label: int = 1  # 1 = include, 0 = exclude
+
+class CutoutBase64Request(BaseModel):
+    image_base64: str
+    mode: str = "auto"  # auto (IS-Net), hq (BiRefNet-lite), interactive (SAM)
+    points: Optional[List[CutoutPoint]] = None
+    auto_crop: bool = False
+    padding_percent: int = 5
+    bg_mode: str = "transparent"  # transparent, solid
+    bg_color: str = "#FFFFFF"
+    add_shadow: bool = False
+    add_outline: bool = False
+    outline_color: str = "#FFFFFF"
+    outline_width: int = 8
+    output_format: str = "PNG"
+    quality: int = 90
 
 # ============== ROUTES ==============
 
@@ -572,6 +597,150 @@ async def resize_image_base64(req: ResizeBase64Request):
             bg_color=req.bg_color,
             remove_bg=req.remove_bg,
             padding_percent=req.padding_percent,
+        )
+        return {"success": True, **result}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+# ============== SUBJECT CUTOUT ==============
+
+def _validate_cutout_params(
+    mode: str,
+    bg_mode: str,
+    output_format: str,
+    padding_percent: int,
+    outline_width: int,
+):
+    if mode not in ALLOWED_CUTOUT_MODES:
+        raise HTTPException(status_code=400, detail=f"mode must be one of {', '.join(ALLOWED_CUTOUT_MODES)}")
+    if bg_mode not in ALLOWED_CUTOUT_BG_MODES:
+        raise HTTPException(status_code=400, detail=f"bg_mode must be one of {', '.join(ALLOWED_CUTOUT_BG_MODES)}")
+    if output_format not in ALLOWED_OUTPUT_FORMATS:
+        raise HTTPException(status_code=400, detail="Format must be WEBP, JPEG, or PNG")
+    if not (0 <= padding_percent <= 35):
+        raise HTTPException(status_code=400, detail="padding_percent must be between 0 and 35")
+    if not (1 <= outline_width <= 30):
+        raise HTTPException(status_code=400, detail="outline_width must be between 1 and 30")
+
+
+@api_router.post("/images/cutout")
+async def cutout_subject(
+    files: List[UploadFile] = File(...),
+    mode: str = Form("auto"),
+    points: Optional[str] = Form(None),
+    auto_crop: bool = Form(False),
+    padding_percent: int = Form(5),
+    bg_mode: str = Form("transparent"),
+    bg_color: str = Form("#FFFFFF"),
+    add_shadow: bool = Form(False),
+    add_outline: bool = Form(False),
+    outline_color: str = Form("#FFFFFF"),
+    outline_width: int = Form(8),
+    output_format: str = Form("PNG"),
+    quality: int = Form(90),
+):
+    if len(files) > 10:
+        raise HTTPException(status_code=400, detail="Maximum 10 images allowed per batch")
+    if mode == "interactive" and len(files) > 1:
+        raise HTTPException(status_code=400, detail="Interactive mode processes one image at a time")
+
+    _validate_cutout_params(mode, bg_mode, output_format, padding_percent, outline_width)
+
+    parsed_points = None
+    if points:
+        try:
+            raw_pts = json.loads(points)
+            if not isinstance(raw_pts, list):
+                raise ValueError("points must be a JSON list")
+            parsed_points = [
+                {"x": float(p["x"]), "y": float(p["y"]), "label": int(p.get("label", 1))}
+                for p in raw_pts
+            ]
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid points payload: {exc}")
+
+    results = []
+    for file in files:
+        try:
+            content = await file.read()
+            if len(content) > 10 * 1024 * 1024:
+                results.append({
+                    "original_name": file.filename,
+                    "success": False,
+                    "error": "File exceeds 10MB limit",
+                })
+                continue
+
+            result = await asyncio.to_thread(
+                process_subject_cutout,
+                content,
+                mode=mode,
+                points=parsed_points,
+                auto_crop=auto_crop,
+                padding_percent=padding_percent,
+                bg_mode=bg_mode,
+                bg_color=bg_color,
+                add_shadow=add_shadow,
+                add_outline=add_outline,
+                outline_color=outline_color,
+                outline_width=outline_width,
+                output_format=output_format,
+                quality=quality,
+            )
+            ext = output_format.lower().replace("jpeg", "jpg")
+            original_name = file.filename or "image"
+            new_name = os.path.splitext(original_name)[0] + f"-cutout.{ext}"
+
+            results.append({
+                "original_name": original_name,
+                "new_name": new_name,
+                "success": True,
+                **result,
+            })
+        except Exception as e:
+            results.append({
+                "original_name": file.filename,
+                "success": False,
+                "error": str(e),
+            })
+
+    return {"images": results}
+
+
+@api_router.post("/images/cutout-base64")
+async def cutout_subject_base64(req: CutoutBase64Request):
+    _validate_cutout_params(
+        req.mode, req.bg_mode, req.output_format, req.padding_percent, req.outline_width
+    )
+
+    try:
+        content = base64.b64decode(req.image_base64)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 image data")
+
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Image exceeds 10MB limit")
+
+    pts = [p.model_dump() for p in req.points] if req.points else None
+
+    try:
+        result = await asyncio.to_thread(
+            process_subject_cutout,
+            content,
+            mode=req.mode,
+            points=pts,
+            auto_crop=req.auto_crop,
+            padding_percent=req.padding_percent,
+            bg_mode=req.bg_mode,
+            bg_color=req.bg_color,
+            add_shadow=req.add_shadow,
+            add_outline=req.add_outline,
+            outline_color=req.outline_color,
+            outline_width=req.outline_width,
+            output_format=req.output_format,
+            quality=req.quality,
         )
         return {"success": True, **result}
     except ValueError as e:

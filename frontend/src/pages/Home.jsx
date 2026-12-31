@@ -14,6 +14,7 @@ import {
   Text,
   Code,
   Scaling,
+  Scissors,
   Film,
   Shapes,
   Clock
@@ -48,9 +49,17 @@ const utilities = [
     path: "/image-resizer",
     icon: Scaling,
     title: "Redimensionar",
-    description: "Cambia el tamaño de imágenes por píxeles o porcentaje en lote",
+    description: "Cambia tamaño, extiende fondos de estudio o quita el fondo con IA",
     color: "from-violet-500 to-purple-400",
     bgGlow: "group-hover:shadow-[0_0_40px_-10px_hsl(270_70%_55%/0.4)]"
+  },
+  {
+    path: "/subject-cutout",
+    icon: Scissors,
+    title: "Recortar Sujeto",
+    description: "Recorta sujetos con IA en 3 modos: rápido, alta precisión o interactivo por clic",
+    color: "from-emerald-500 to-cyan-400",
+    bgGlow: "group-hover:shadow-[0_0_40px_-10px_hsl(160_75%_45%/0.4)]"
   },
   {
     path: "/text-to-html",
