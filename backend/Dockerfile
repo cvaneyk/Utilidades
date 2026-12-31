@@ -14,6 +14,10 @@ COPY requirements.txt .
 # Install Python dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Pre-download IS-Net ONNX model for AI background removal so runtime has zero cold-start download
+ENV BG_MODEL_DIR=/app/models
+RUN mkdir -p /app/models && python -c "import urllib.request; urllib.request.urlretrieve('https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx', '/app/models/isnet-general-use.onnx')"
+
 # Copy application code
 COPY . .
 

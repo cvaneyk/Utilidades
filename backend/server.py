@@ -24,6 +24,12 @@ import httpx
 import asyncio
 import shutil
 import tempfile
+from image_processing import (
+    ALLOWED_FILL_MODES,
+    ALLOWED_FIT_MODES,
+    ALLOWED_OUTPUT_FORMATS,
+    process_resize_image,
+)
 
 ROOT_DIR = Path(__file__).parent
 
@@ -173,6 +179,11 @@ class ResizeBase64Request(BaseModel):
     percentage: Optional[int] = None
     quality: int = 85
     output_format: str = "WEBP"
+    fit_mode: str = "proportional"  # proportional, contain, cover, stretch
+    fill_mode: str = "edge"  # edge, blur, solid, transparent
+    bg_color: str = "#FFFFFF"
+    remove_bg: bool = False
+    padding_percent: int = 0
 
 # ============== ROUTES ==============
 
@@ -434,50 +445,28 @@ async def convert_images_to_webp(files: List[UploadFile] = File(...)):
 
 # ============== IMAGE RESIZER ==============
 
-def _resize_image_bytes(content: bytes, width, height, percentage, quality, output_format) -> dict:
-    image = Image.open(io.BytesIO(content))
-    original_width, original_height = image.size
-
-    if percentage:
-        new_width = int(original_width * percentage / 100)
-        new_height = int(original_height * percentage / 100)
-    elif width and height:
-        new_width, new_height = width, height
-    elif width:
-        ratio = width / original_width
-        new_width = width
-        new_height = int(original_height * ratio)
-    else:
-        ratio = height / original_height
-        new_width = int(original_width * ratio)
-        new_height = height
-
-    image = image.resize((new_width, new_height), Image.LANCZOS)
-
-    if output_format == "JPEG" and image.mode in ("RGBA", "LA", "P"):
-        background = Image.new("RGB", image.size, (255, 255, 255))
-        if image.mode == "P":
-            image = image.convert("RGBA")
-        background.paste(image, mask=image.split()[-1] if image.mode == "RGBA" else None)
-        image = background
-    elif image.mode == "P":
-        image = image.convert("RGBA")
-
-    buffer = io.BytesIO()
-    save_kwargs = {"format": output_format}
-    if output_format != "PNG":
-        save_kwargs["quality"] = quality
-    image.save(buffer, **save_kwargs)
-    buffer.seek(0)
-
-    img_base64 = base64.b64encode(buffer.getvalue()).decode()
-    return {
-        "img_base64": img_base64,
-        "original_size": f"{original_width}x{original_height}",
-        "new_size": f"{new_width}x{new_height}",
-        "size_bytes": len(buffer.getvalue()),
-        "format": output_format,
-    }
+def _validate_resize_params(
+    width: Optional[int],
+    height: Optional[int],
+    percentage: Optional[int],
+    output_format: str,
+    fit_mode: str,
+    fill_mode: str,
+    remove_bg: bool,
+    padding_percent: int,
+):
+    if output_format not in ALLOWED_OUTPUT_FORMATS:
+        raise HTTPException(status_code=400, detail="Format must be WEBP, JPEG, or PNG")
+    if fit_mode not in ALLOWED_FIT_MODES:
+        raise HTTPException(status_code=400, detail=f"fit_mode must be one of {', '.join(ALLOWED_FIT_MODES)}")
+    if fill_mode not in ALLOWED_FILL_MODES:
+        raise HTTPException(status_code=400, detail=f"fill_mode must be one of {', '.join(ALLOWED_FILL_MODES)}")
+    if not (0 <= padding_percent <= 35):
+        raise HTTPException(status_code=400, detail="padding_percent must be between 0 and 35")
+    if not (width or height or percentage or remove_bg):
+        raise HTTPException(status_code=400, detail="Provide width, height, percentage, or enable remove_bg")
+    if fit_mode in ("contain", "cover") and not percentage and not (width and height):
+        raise HTTPException(status_code=400, detail=f"Both width and height are required for fit_mode='{fit_mode}'")
 
 
 @api_router.post("/images/resize")
@@ -487,14 +476,18 @@ async def resize_images(
     height: Optional[int] = Form(None),
     percentage: Optional[int] = Form(None),
     quality: int = Form(85),
-    output_format: str = Form("WEBP")
+    output_format: str = Form("WEBP"),
+    fit_mode: str = Form("proportional"),
+    fill_mode: str = Form("edge"),
+    bg_color: str = Form("#FFFFFF"),
+    remove_bg: bool = Form(False),
+    padding_percent: int = Form(0),
 ):
     if len(files) > 10:
         raise HTTPException(status_code=400, detail="Maximum 10 images allowed per batch")
-    if output_format not in ("WEBP", "JPEG", "PNG"):
-        raise HTTPException(status_code=400, detail="Format must be WEBP, JPEG, or PNG")
-    if not (width or height or percentage):
-        raise HTTPException(status_code=400, detail="Provide width, height, or percentage")
+    _validate_resize_params(
+        width, height, percentage, output_format, fit_mode, fill_mode, remove_bg, padding_percent
+    )
 
     resized_images = []
 
@@ -509,7 +502,20 @@ async def resize_images(
                 })
                 continue
 
-            result = _resize_image_bytes(content, width, height, percentage, quality, output_format)
+            result = await asyncio.to_thread(
+                process_resize_image,
+                content,
+                width=width,
+                height=height,
+                percentage=percentage,
+                quality=quality,
+                output_format=output_format,
+                fit_mode=fit_mode,
+                fill_mode=fill_mode,
+                bg_color=bg_color,
+                remove_bg=remove_bg,
+                padding_percent=padding_percent,
+            )
             ext = output_format.lower().replace("jpeg", "jpg")
             original_name = file.filename or "image"
             new_name = os.path.splitext(original_name)[0] + f".{ext}"
@@ -533,10 +539,16 @@ async def resize_images(
 
 @api_router.post("/images/resize-base64")
 async def resize_image_base64(req: ResizeBase64Request):
-    if req.output_format not in ("WEBP", "JPEG", "PNG"):
-        raise HTTPException(status_code=400, detail="Format must be WEBP, JPEG, or PNG")
-    if not (req.width or req.height or req.percentage):
-        raise HTTPException(status_code=400, detail="Provide width, height, or percentage")
+    _validate_resize_params(
+        req.width,
+        req.height,
+        req.percentage,
+        req.output_format,
+        req.fit_mode,
+        req.fill_mode,
+        req.remove_bg,
+        req.padding_percent,
+    )
 
     try:
         content = base64.b64decode(req.image_base64)
@@ -547,8 +559,23 @@ async def resize_image_base64(req: ResizeBase64Request):
         raise HTTPException(status_code=400, detail="Image exceeds 10MB limit")
 
     try:
-        result = _resize_image_bytes(content, req.width, req.height, req.percentage, req.quality, req.output_format)
+        result = await asyncio.to_thread(
+            process_resize_image,
+            content,
+            width=req.width,
+            height=req.height,
+            percentage=req.percentage,
+            quality=req.quality,
+            output_format=req.output_format,
+            fit_mode=req.fit_mode,
+            fill_mode=req.fill_mode,
+            bg_color=req.bg_color,
+            remove_bg=req.remove_bg,
+            padding_percent=req.padding_percent,
+        )
         return {"success": True, **result}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=422, detail=str(e))
 
