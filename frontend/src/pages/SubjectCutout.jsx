@@ -51,7 +51,7 @@ const CUTOUT_MODES = [
     {
         value: "hq",
         label: "Alta precisión",
-        model: "BiRefNet-lite",
+        model: "ORMBG",
         badge: "Máx. detalle",
         icon: Sparkles,
         desc: "Máxima definición en pelo, transparencias y bordes complejos. Soporta lotes de hasta 10 imágenes.",
@@ -240,7 +240,7 @@ export default function SubjectCutout() {
         setLoading(true);
         const modeLabel =
             cutoutMode === "hq"
-                ? "Recortando con BiRefNet-lite (alta precisión)..."
+                ? "Recortando con ORMBG (alta precisión)..."
                 : cutoutMode === "interactive"
                 ? "Recortando tu selección con SAM..."
                 : "Recortando sujeto con IS-Net...";

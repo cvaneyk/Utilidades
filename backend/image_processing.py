@@ -30,9 +30,9 @@ MODEL_SPECS: Dict[str, Dict[str, str]] = {
         "filename": "isnet-general-use.onnx",
         "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx",
     },
-    "birefnet": {
-        "filename": "BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx",
-        "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx",
+    "ormbg": {
+        "filename": "ormbg.onnx",
+        "url": "https://huggingface.co/onnx-community/ormbg-ONNX/resolve/main/onnx/model.onnx",
     },
     "sam_encoder": {
         "filename": "sam_vit_b_01ec64.encoder.quant.onnx",
@@ -45,7 +45,7 @@ MODEL_SPECS: Dict[str, Dict[str, str]] = {
 }
 
 ISNET_INPUT_SIZE = (1024, 1024)
-BIREFNET_INPUT_SIZE = (1024, 1024)
+ORMBG_INPUT_SIZE = (1024, 1024)
 SAM_INPUT_SIZE = (684, 1024)  # (height, width) matching rembg's exported SAM ONNX graph
 
 # Keep at most 2 model groups loaded in RAM at once to keep VPS memory bounded
@@ -123,11 +123,13 @@ def _create_ort_session(model_path: Path):
         ) from exc
 
     sess_opts = ort.SessionOptions()
-    # Cap threads so CPU inference does not starve sibling services on the VPS
+    # Cap threads and disable sticky memory arena so CPU inference stays lean in Docker/VPS
     cpu_count = os.cpu_count() or 2
     sess_opts.intra_op_num_threads = max(1, min(4, cpu_count))
     sess_opts.inter_op_num_threads = 1
-    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    sess_opts.enable_cpu_mem_arena = False
+    sess_opts.enable_mem_pattern = False
+    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
 
     return ort.InferenceSession(
         str(model_path),
@@ -137,7 +139,7 @@ def _create_ort_session(model_path: Path):
 
 
 def _get_model_group(group_key: str):
-    """Lazy-load an ONNX model group ('isnet', 'birefnet', or 'sam') with LRU eviction."""
+    """Lazy-load an ONNX model group ('isnet', 'ormbg', or 'sam') with LRU eviction."""
     with _model_load_lock:
         if group_key in _model_groups:
             _model_groups.move_to_end(group_key)
@@ -145,8 +147,8 @@ def _get_model_group(group_key: str):
 
         if group_key == "isnet":
             loaded = _create_ort_session(_ensure_model_downloaded("isnet"))
-        elif group_key == "birefnet":
-            loaded = _create_ort_session(_ensure_model_downloaded("birefnet"))
+        elif group_key == "ormbg":
+            loaded = _create_ort_session(_ensure_model_downloaded("ormbg"))
         elif group_key == "sam":
             enc_path = _ensure_model_downloaded("sam_encoder")
             dec_path = _ensure_model_downloaded("sam_decoder")
@@ -209,34 +211,22 @@ def remove_background_ai(image: Image.Image) -> Image.Image:
 
 
 def remove_background_hq(image: Image.Image) -> Image.Image:
-    """High-precision background removal using BiRefNet-general-lite (Swin-Tiny, 1024x1024)."""
+    """High-precision background removal using ORMBG (1024x1024, ~660MB peak RAM on CPU)."""
     rgb = image.convert("RGB")
     orig_size = rgb.size
 
-    resized = rgb.resize(BIREFNET_INPUT_SIZE, Image.Resampling.LANCZOS)
+    resized = rgb.resize(ORMBG_INPUT_SIZE, Image.Resampling.BILINEAR)
+    # Per onnx-community/ormbg-ONNX preprocessor_config.json: rescale 1/255, do_normalize=false
     arr = np.asarray(resized, dtype=np.float32) / 255.0
-    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-    arr = (arr - mean) / std
     input_tensor = np.transpose(arr, (2, 0, 1))[np.newaxis, ...]
 
-    session = _get_model_group("birefnet")
+    session = _get_model_group("ormbg")
     input_name = session.get_inputs()[0].name
 
     with _inference_lock:
         outputs = session.run(None, {input_name: input_tensor})
 
-    logits = outputs[0][0, 0, :, :].astype(np.float32)
-    logits = np.clip(logits, -60.0, 60.0)
-    pred = 1.0 / (1.0 + np.exp(-logits))
-
-    ma = float(np.max(pred))
-    mi = float(np.min(pred))
-    if ma > mi:
-        pred = (pred - mi) / (ma - mi)
-    else:
-        pred = np.clip(pred, 0.0, 1.0)
-
+    pred = np.clip(outputs[0][0, 0, :, :].astype(np.float32), 0.0, 1.0)
     mask_img = Image.fromarray((pred * 255.0).clip(0, 255).astype(np.uint8), mode="L")
     mask_img = mask_img.resize(orig_size, Image.Resampling.LANCZOS)
     return _apply_mask_to_rgba(image, mask_img)

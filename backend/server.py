@@ -197,7 +197,7 @@ class CutoutPoint(BaseModel):
 
 class CutoutBase64Request(BaseModel):
     image_base64: str
-    mode: str = "auto"  # auto (IS-Net), hq (BiRefNet-lite), interactive (SAM)
+    mode: str = "auto"  # auto (IS-Net), hq (ORMBG), interactive (SAM)
     points: Optional[List[CutoutPoint]] = None
     auto_crop: bool = False
     padding_percent: int = 5
